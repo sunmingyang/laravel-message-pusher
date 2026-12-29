@@ -354,4 +354,53 @@ class MessagePusherTest extends TestCase
         $onlyContent = PushMessage::make('标题', '', '正文');
         $this->assertSame('正文', $onlyContent->content);
     }
+
+    public function test_service_provider_binds_client_non_singleton_for_octane_safety(): void
+    {
+        $container = new \Illuminate\Container\Container;
+        $endpoint = 'https://push-a.example.com/push/demo';
+
+        $container->bind(PushEndpointResolver::class, static function () use (&$endpoint): PushEndpointResolver {
+            $captured = $endpoint;
+
+            return new class($captured) implements PushEndpointResolver
+            {
+                public function __construct(private readonly string $url) {}
+
+                public function resolveWebhookUrl(?string $channel = null): ?string
+                {
+                    return $this->url;
+                }
+            };
+        });
+
+        $provider = new \Sunmingyang\MessagePusher\MessagePusherServiceProvider($container);
+        $provider->register();
+
+        $this->assertFalse($container->isShared(MessagePusherClient::class));
+
+        $dispatched = [];
+        Bus::swap(new class($dispatched)
+        {
+            /** @param list<object> $dispatched */
+            public function __construct(private array &$dispatched) {}
+
+            public function dispatch(object $job): void
+            {
+                $this->dispatched[] = $job;
+            }
+        });
+
+        $clientA = $container->make(MessagePusherClient::class);
+        $this->assertTrue($clientA->dispatch(PushMessage::make('告警A', '第一次请求')));
+
+        $endpoint = 'https://push-b.example.com/push/demo';
+        $clientB = $container->make(MessagePusherClient::class);
+        $this->assertNotSame($clientA, $clientB);
+        $this->assertTrue($clientB->dispatch(PushMessage::make('告警B', 'Octane下一请求')));
+
+        $this->assertCount(2, $dispatched);
+        $this->assertSame('https://push-a.example.com/push/demo', $dispatched[0]->url);
+        $this->assertSame('https://push-b.example.com/push/demo', $dispatched[1]->url);
+    }
 }
